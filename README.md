@@ -1,6 +1,6 @@
 # ai-infra
 
-Infra compartilhada de **dev local**: uma instância de cada serviço, rodando permanentemente na máquina, servindo todos os projetos (um "bairro" onde cada projeto tem a sua casa e não enxerga a dos outros). Nenhum ambiente publicado aponta pra cá: qa/hml/produção rodam os serviços dentro do cluster de cada projeto (`ai-ops/docs-human/ai-base/infra.md`).
+Infra compartilhada de **dev local**: uma instância de cada serviço, rodando permanentemente na máquina, servindo todos os projetos (um "bairro" onde cada projeto tem a sua casa e não enxerga a dos outros). Nenhum ambiente publicado aponta pra cá: `qa`, `hml`, `preview` e `review-*` rodam os serviços dentro do cluster `esteira-nao-prod`, e produção dentro do `esteira-prd-local` (k3d locais; produção é um Destino `local`/`aws`) — ver `ai-ops/docs-human/infra/kubernetes-local.md` e `ai-ops/docs-human/ai-base/infra.md`. Não existe ambiente `dev` publicado: dev é a sua máquina, e é aqui.
 
 | Serviço | Acesso (só `127.0.0.1`) | Casa de cada projeto |
 |---|---|---|
