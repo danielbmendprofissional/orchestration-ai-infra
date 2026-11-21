@@ -6,7 +6,7 @@
 //   node infra-config.mjs up                    render → compose up na ordem certa → apply → verify
 //   node infra-config.mjs apply [--dry-run]     render + reconcilia os serviços que estão de pé
 //   node infra-config.mjs diff                  = apply --dry-run (não muda nada, nem o .env)
-//   node infra-config.mjs verify                saúde + muros entre projetos + portas + segredos
+//   node infra-config.mjs verify [--projeto=<nome>]   saúde + muros entre projetos + portas + segredos (com --projeto: a infra toda, mas só os testes da casa desse projeto)
 //   node infra-config.mjs dashboards export     painéis do Grafana (UI) → container/grafana/dashboards/
 //   node infra-config.mjs secrets <projeto> --csproj=<caminho>   contrato do projeto → user-secrets da API (.NET)
 //
@@ -495,6 +495,8 @@ async function reloadObservability() {
 // ───────────────────────── verify ─────────────────────────
 async function verify() {
   let failures = 0;
+  if (opt.projeto && !PROJECTS.some((p) => p.name === opt.projeto)) throw new Error(`--projeto=${opt.projeto}: não existe em projects.json (${PROJECTS.map((p) => p.name).join(", ")})`);
+  const alvo = (p) => !opt.projeto || p.name === opt.projeto;   // só afeta o que é testado POR projeto; a infra compartilhada e os muros contra os outros bancos continuam inteiros
   const check = (cond, okMsg, failMsg) => (cond ? say.ok(okMsg) : (failures++, say.fail(failMsg)));
 
   say.step("containers");
@@ -522,7 +524,7 @@ async function verify() {
   say.step("muros — Postgres");
   const pgProjects = PROJECTS.filter((p) => p.postgres);
   const dbs = ["postgres", "keycloak", ...pgProjects.map((p) => p.name)];
-  for (const p of pgProjects) {
+  for (const p of pgProjects.filter(alvo)) {
     const { owner } = pgRoles(p);
     const tryConn = (db) => run("docker", ["exec", "-e", `PGPASSWORD=${secret(`${P(p)}_PG_OWNER_PASSWORD`)}`, "postgres", "psql", "-h", "127.0.0.1", "-U", owner, "-d", db, "-Atc", "select 1"], { allowFail: true });
     const own = tryConn(p.name);
@@ -538,7 +540,7 @@ async function verify() {
   say.step("muros — Redis");
   const rcli = (user, pass, ...cmd) => run("docker", ["exec", "-e", `REDISCLI_AUTH=${pass}`, "redis", "redis-cli", "--no-auth-warning", ...(user ? ["--user", user] : []), ...cmd], { allowFail: true }).stdout.trim();
   check(/NOAUTH|WRONGPASS|denied/i.test(run("docker", ["exec", "redis", "redis-cli", "get", "x"], { allowFail: true }).stdout), "usuário default desligado", "redis aceita comando sem login");
-  for (const p of PROJECTS.filter((x) => x.redis)) {
+  for (const p of PROJECTS.filter((x) => x.redis && alvo(x))) {
     const pass = secret(`${P(p)}_REDIS_PASSWORD`);
     check(rcli(p.name, pass, "set", `${p.name}:__verify__`, "1", "EX", "10") === "OK", `${p.name}: escreve em ${p.name}:*`, `${p.name}: não escreve no próprio prefixo`);
     for (const [what, cmd] of [["chave alheia", ["get", "outro:__verify__"]], ["KEYS", ["keys", "*"]], ["SCAN", ["scan", "0"]], ["FLUSHALL", ["flushall"]], ["CONFIG", ["config", "get", "*"]]]) {
@@ -548,7 +550,7 @@ async function verify() {
 
   say.step("muros — RabbitMQ");
   const rabbitAuth = [secret("RABBITMQ_DEFAULT_USER"), secret("RABBITMQ_DEFAULT_PASS")];
-  for (const p of PROJECTS.filter((x) => x.rabbitmq)) {
+  for (const p of PROJECTS.filter((x) => x.rabbitmq && alvo(x))) {
     const perms = (await http("GET", `http://127.0.0.1:15672/api/users/${p.name}/permissions`, { auth: rabbitAuth })).json;
     const vhosts = Array.isArray(perms) ? perms.map((x) => x.vhost) : [];
     check(vhosts.length === 1 && vhosts[0] === p.name, `${p.name}: permissão só no vhost ${p.name}`, `${p.name}: permissões em [${vhosts.join(", ")}]`);
@@ -559,7 +561,7 @@ async function verify() {
   }
 
   say.step("Keycloak");
-  for (const p of PROJECTS.filter((x) => x.keycloak)) {
+  for (const p of PROJECTS.filter((x) => x.keycloak && alvo(x))) {
     const wk = await http("GET", `http://127.0.0.1:8080/realms/${p.name}/.well-known/openid-configuration`);
     check(wk.ok, `realm ${p.name} publicado`, `realm ${p.name}: HTTP ${wk.status}`);
     // client_credentials: sucesso (service account) ou "unauthorized_client" = segredo certo; "invalid_client" = errado
@@ -582,6 +584,7 @@ async function verify() {
   const targets = (await http("GET", "http://127.0.0.1:9090/api/v1/targets?state=active").catch(() => ({ json: {} }))).json?.data?.activeTargets ?? [];
   for (const t of targets) {
     const isProject = t.labels.job === "projects";
+    if (isProject && opt.projeto && t.labels.project !== opt.projeto) continue;
     if (t.health === "up") say.ok(`prometheus ${t.labels.job}${isProject ? ` (${t.labels.project})` : ""}: up`);
     else if (isProject) say.warn(`prometheus projects (${t.labels.project}): ${t.health} — API do projeto não está rodando?`);
     else check(false, "", `prometheus ${t.labels.job}: ${t.health} ${t.lastError ?? ""}`);

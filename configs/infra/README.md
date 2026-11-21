@@ -20,6 +20,7 @@ node infra-config.mjs up          # máquina nova / depois de mudar o compose: t
 node infra-config.mjs diff        # o que o apply mudaria (não muda nada, nem o .env)
 node infra-config.mjs apply       # manifesto/.env → instâncias (só os serviços que estão de pé)
 node infra-config.mjs verify      # saúde + muros entre projetos + portas + segredos; sai com erro se algo falhar
+node infra-config.mjs verify --projeto=<nome>   # a infra toda, mas só os testes da casa desse projeto (dia a dia de quem trabalha num projeto só)
 node infra-config.mjs dashboards export   # painel ajustado na UI do Grafana → container/grafana/dashboards/
 node infra-config.mjs secrets <projeto> --csproj=<csproj da API>   # contrato do projeto → user-secrets do .NET (mescla, sem BOM)
 node infra-versions.mjs check     # versão nova de cada imagem (só leitura; quem atualiza é o agent infra-versions-config)
