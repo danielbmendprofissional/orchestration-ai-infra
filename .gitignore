@@ -17,6 +17,8 @@ Claude outputs
 **/.env.tmp
 # derivados do configs/infra/infra-config.mjs (contêm hash/segredo de projeto) — refeitos a cada apply
 container/generated/
+# dumps do `infra-config.mjs reset` (dado real de projeto) — nunca versionar
+container/backups/
 
 # ============================================================
 # Proteção contra vazamento (bloco padrão do ecossistema)

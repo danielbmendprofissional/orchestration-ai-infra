@@ -9,10 +9,12 @@
 //   node infra-config.mjs verify [--projeto=<nome>]   saúde + muros entre projetos + portas + segredos (com --projeto: a infra toda, mas só os testes da casa desse projeto)
 //   node infra-config.mjs dashboards export     painéis do Grafana (UI) → container/grafana/dashboards/
 //   node infra-config.mjs secrets <projeto> --csproj=<caminho>   contrato do projeto → user-secrets da API (.NET)
+//   node infra-config.mjs reset <projeto> --escopo=dados|recursos|tudo|recriar [--servico=postgres,redis,rabbitmq,keycloak]
+//                         [--backup=sim|nao] [--confirmar=<projeto>]   apaga dados/recursos de UM projeto (simulação, a menos que --confirmar)
 //
 // Opções: --env=<.env>  --only=postgres,redis,rabbitmq,keycloak,pgadmin (apply)
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdirSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdirSync, unlinkSync, statSync } from "node:fs";
 import { dirname, join, resolve, relative } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -32,12 +34,16 @@ const opt = Object.fromEntries(
   })
 );
 const ENV_FILE = resolve(opt.env || join(CONTAINER, ".env"));
-const DRY = !!opt["dry-run"] || cmd === "diff" || cmd === "verify" || cmd === "secrets";   // nunca gera segredo no .env
+const RESET_SCOPES = ["dados", "recursos", "tudo", "recriar"];
+const RESET_SERVICES = ["postgres", "redis", "rabbitmq", "keycloak"];
+// reset só executa com --confirmar=<projeto>; sem isso é simulação (como o diff)
+const DRY = !!opt["dry-run"] || cmd === "diff" || cmd === "verify" || cmd === "secrets" || (cmd === "reset" && opt.confirmar !== args[0]);   // nunca gera segredo no .env
 const ONLY = opt.only ? String(opt.only).split(",") : null;
 const wants = (svc) => !ONLY || ONLY.includes(svc);
 
-if (!["up", "apply", "diff", "verify", "dashboards", "secrets"].includes(cmd) || (cmd === "dashboards" && args[0] !== "export") || (cmd === "secrets" && (!args[0] || !opt.csproj))) {
-  console.error("uso: node infra-config.mjs <up|apply|diff|verify|dashboards export|secrets <projeto> --csproj=<caminho>> [opções] — ver README.md");
+if (!["up", "apply", "diff", "verify", "dashboards", "secrets", "reset"].includes(cmd) || (cmd === "dashboards" && args[0] !== "export") || (cmd === "secrets" && (!args[0] || !opt.csproj))
+  || (cmd === "reset" && (!args[0] || !RESET_SCOPES.includes(opt.escopo)))) {
+  console.error("uso: node infra-config.mjs <up|apply|diff|verify|dashboards export|secrets <projeto> --csproj=<caminho>|reset <projeto> --escopo=dados|recursos|tudo|recriar> [opções] — ver README.md");
   process.exit(2);
 }
 
@@ -81,6 +87,12 @@ const envFile = {
       this.lines.push(`${name}=${value}`);
     }
     this.dirty = true;
+  },
+  remove(names) {   // tira variáveis pelo nome exato; devolve quantas saíram
+    const before = this.lines.length;
+    this.lines = this.lines.filter((l) => !names.some((n) => l.startsWith(n + "=")));
+    if (this.lines.length !== before) this.dirty = true;
+    return before - this.lines.length;
   },
   save() {
     if (!this.dirty) return;
@@ -651,6 +663,170 @@ function loadUserSecrets() {
   say.change(`${p.name}: ${changed.length} chave(s) gravada(s) no user-secrets ${id}: ${changed.join(", ")}`);
 }
 
+// ───────────────────────── reset (apagar dados/recursos de UM projeto) ─────────────────────────
+// Só enxerga o que tem o nome do projeto (banco e roles, prefixo Redis, vhost e usuário, realm): nunca outro projeto,
+// nunca a infra compartilhada. Simulação por padrão; executa só com --confirmar=<projeto> e, havendo banco no
+// escopo, --backup=sim|nao (a escolha é do humano, o agent pergunta). Restore de backup é sempre do humano.
+//   dados     esvazia e mantém a casa: Postgres = banco apagado e recriado (mais limpo); Redis = chaves do prefixo;
+//             RabbitMQ = mensagens das filas; Keycloak = usuários e sessões (dev users voltam no apply)
+//   recursos  apaga a casa (banco+roles, ACL+chaves, vhost+usuário, realm); manifesto e segredos ficam
+//   tudo      recursos + remove PROJECT_<P>_* do .env e o generated/projects/<p>.* (apply depois gera segredos NOVOS)
+//   recriar   recursos + apply + verify --projeto (volta vazia, com os MESMOS segredos)
+const SERVICE_SECRETS = {
+  postgres: ["PG_OWNER_PASSWORD", "PG_APP_PASSWORD"], redis: ["REDIS_PASSWORD"],
+  rabbitmq: ["RABBITMQ_PASSWORD"], keycloak: ["KEYCLOAK_CLIENT_SECRET", "KEYCLOAK_DEV_PASSWORD"],
+};
+const pgDbExists = (db) => psql("postgres", `SELECT 1 FROM pg_database WHERE datname = ${lit(db)};`) === "1";
+const pgTerminate = (db) => psql("postgres", `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ${lit(db)} AND pid <> pg_backend_pid();`);
+
+// Roles do projeto (owner/app/connect + memberPattern), nunca superusuário, keycloak, monitoring nem role de outro projeto.
+function pgProjectRoles(p) {
+  const r = pgRoles(p);
+  if (r.pattern.replace(/[\\%_]/g, "").length < 2) throw new Error(`memberPattern "${r.pattern}" de ${p.name} é largo demais pra apagar roles por padrão`);
+  const core = [r.owner, r.connect, r.app].filter(Boolean);
+  const others = PROJECTS.filter((x) => x.name !== p.name && x.postgres).flatMap((x) => { const o = pgRoles(x); return [o.owner, o.connect, o.app].filter(Boolean); });
+  const protectedRoles = new Set(["keycloak", "monitoring", secret("POSTGRES_USER"), ...others]);
+  return psql("postgres", `SELECT rolname FROM pg_roles WHERE NOT rolsuper AND rolname NOT LIKE 'pg\\_%' AND (rolname IN (${core.map(lit).join(",")}) OR rolname LIKE ${lit(r.pattern)});`)
+    .split("\n").filter((n) => n && !protectedRoles.has(n));
+}
+
+function backupPostgres(p) {
+  const dir = join(CONTAINER, "backups");
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, `${p.name}-${new Date().toISOString().replace(/[:T]/g, "-").slice(0, 19)}.dump`);
+  const tmp = `/tmp/${p.name}-reset.dump`;
+  run("docker", ["exec", "postgres", "pg_dump", "-U", secret("POSTGRES_USER"), "-d", p.name, "-F", "c", "-f", tmp]);
+  run("docker", ["cp", `postgres:${tmp}`, file]);
+  run("docker", ["exec", "postgres", "rm", "-f", tmp], { allowFail: true });
+  if (!existsSync(file) || statSync(file).size === 0) throw new Error(`backup de ${p.name} ficou vazio/ausente (${file}) — nada foi apagado`);
+  return file;
+}
+
+async function resetPostgres(p, sub, backup) {
+  say.step(`Postgres — ${sub}`);
+  if (!running("postgres")) return say.warn("container postgres fora — pulado");
+  const exists = pgDbExists(p.name);
+  const roles = sub === "recursos" ? pgProjectRoles(p) : [];
+  if (exists) {
+    const size = psql("postgres", `SELECT pg_size_pretty(pg_database_size(${lit(p.name)}));`);
+    say.change(sub === "dados" ? `banco ${p.name} (${size}): apagar e recriar vazio (roles, grants e muros refeitos pelo apply)` : `banco ${p.name} (${size}): apagar`);
+  } else say.skip(`banco ${p.name} não existe`);
+  if (roles.length) say.change(`roles: ${roles.join(", ")}`);
+  if (DRY) return exists && say.skip("backup (pg_dump) em container/backups/ — decisão do humano, na execução: --backup=sim|nao");
+  if (exists && backup === "sim") say.ok(`backup: ${relative(INFRA_ROOT, backupPostgres(p))} (restore é manual, ver README)`);
+  else if (exists) say.warn("sem backup (escolha do humano)");
+  if (exists) { pgTerminate(p.name); psql("postgres", `DROP DATABASE IF EXISTS ${ident(p.name)};`); }
+  for (const r of roles) psql("postgres", `DROP ROLE IF EXISTS ${ident(r)};`);
+  say.ok(`${p.name}: ${exists ? "banco apagado" : "nada a apagar"}${roles.length ? `, ${roles.length} role(s) apagada(s)` : ""}`);
+}
+
+async function resetRedis(p, sub) {
+  say.step(`Redis — ${sub}`);
+  if (!running("redis")) return say.warn("container redis fora — pulado");
+  const admin = (...a) => run("docker", ["exec", "-e", `REDISCLI_AUTH=${secret("REDIS_ADMIN_PASSWORD")}`, "redis", "redis-cli", "--no-auth-warning", "--user", "admin", ...a]);
+  const keys = admin("--scan", "--pattern", `${p.name}:*`).stdout.split("\n").filter(Boolean);
+  say.change(`${keys.length} chave(s) com prefixo ${p.name}:`);
+  if (sub === "recursos") say.change(`usuário ACL ${p.name} (volta no apply, a partir do users.acl)`);
+  if (DRY) return;
+  for (let i = 0; i < keys.length; i += 500) admin("UNLINK", ...keys.slice(i, i + 500));
+  if (sub === "recursos") admin("ACL", "DELUSER", p.name);
+  say.ok(`${p.name}: ${keys.length} chave(s) apagada(s)${sub === "recursos" ? ", usuário ACL removido" : ""}`);
+}
+
+async function resetRabbit(p, sub) {
+  say.step(`RabbitMQ — ${sub}`);
+  if (!running("rabbitmq")) return say.warn("container rabbitmq fora — pulado");
+  const base = "http://127.0.0.1:15672/api", auth = [secret("RABBITMQ_DEFAULT_USER"), secret("RABBITMQ_DEFAULT_PASS")], v = encodeURIComponent(p.name);
+  const hasVhost = (await http("GET", `${base}/vhosts/${v}`, { auth })).ok;
+  if (!hasVhost) return say.skip(`vhost ${p.name} não existe`);
+  if (sub === "recursos") {
+    say.change(`vhost ${p.name} (com filas e mensagens) e usuário ${p.name}`);
+    if (DRY) return;
+    await must("DELETE", `${base}/vhosts/${v}`, { auth });
+    await http("DELETE", `${base}/users/${v}`, { auth });
+    return say.ok(`${p.name}: vhost e usuário apagados`);
+  }
+  const queues = await must("GET", `${base}/queues/${v}`, { auth });
+  say.change(`${queues.reduce((n, q) => n + (q.messages ?? 0), 0)} mensagem(ns) em ${queues.length} fila(s) do vhost ${p.name} (filas ficam)`);
+  if (DRY) return;
+  for (const q of queues) await must("DELETE", `${base}/queues/${v}/${encodeURIComponent(q.name)}/contents`, { auth });
+  say.ok(`${p.name}: filas purgadas`);
+}
+
+async function resetKeycloak(p, sub) {
+  say.step(`Keycloak — ${sub}`);
+  if (!running("keycloak")) return say.warn("container keycloak fora — pulado");
+  const KC = "http://127.0.0.1:8080/admin/realms", bearer = await kcToken(), r = encodeURIComponent(p.name);
+  if (!(await http("GET", `${KC}/${r}`, { bearer })).ok) return say.skip(`realm ${p.name} não existe`);
+  if (sub === "recursos") {
+    say.change(`realm ${p.name} (clients, roles, usuários, sessões)`);
+    if (DRY) return;
+    await must("DELETE", `${KC}/${r}`, { bearer });
+    return say.ok(`${p.name}: realm apagado`);
+  }
+  const count = await must("GET", `${KC}/${r}/users/count`, { bearer });
+  say.change(`${count} usuário(s) e todas as sessões do realm ${p.name} (usuários de teste voltam no apply)`);
+  if (DRY) return;
+  for (;;) {
+    const users = await must("GET", `${KC}/${r}/users?max=200`, { bearer });
+    if (!users.length) break;
+    for (const u of users) await must("DELETE", `${KC}/${r}/users/${u.id}`, { bearer });
+  }
+  await http("POST", `${KC}/${r}/logout-all`, { bearer });
+  say.ok(`${p.name}: usuários apagados`);
+}
+
+async function reset() {
+  const p = PROJECTS.find((x) => x.name === args[0]);
+  if (!p) throw new Error(`projeto "${args[0]}" não está em projects.json (${PROJECTS.map((x) => x.name).join(", ")}) — reset só mexe em projeto do manifesto`);
+  if (opt.confirmar !== undefined && opt.confirmar !== p.name) throw new Error(`--confirmar=${opt.confirmar}: tem que ser exatamente o nome do projeto (${p.name})`);
+  if (!envFile.lines) throw new Error(`${ENV_FILE} não existe`);
+  const missingHuman = HUMAN_KEYS.filter((k) => !secret(k));
+  if (missingHuman.length) throw new Error(`faltam no .env (preenchimento humano): ${missingHuman.join(", ")}`);
+  const wanted = opt.servico ? String(opt.servico).split(",") : RESET_SERVICES;
+  const bad = wanted.filter((s) => !RESET_SERVICES.includes(s));
+  if (bad.length) throw new Error(`--servico: ${bad.join(", ")} inválido (opções: ${RESET_SERVICES.join(", ")})`);
+  const svcs = RESET_SERVICES.filter((s) => p[s] && wanted.includes(s));
+  if (!svcs.length) throw new Error(`${p.name} não usa nenhum de ${wanted.join(", ")} no manifesto`);
+  const backup = opt.backup === undefined ? undefined : String(opt.backup);
+  if (backup !== undefined && !["sim", "nao"].includes(backup)) throw new Error("--backup: sim ou nao");
+
+  const scope = String(opt.escopo), sub = scope === "dados" ? "dados" : "recursos";
+  const pgHasDb = svcs.includes("postgres") && running("postgres") && pgDbExists(p.name);
+  if (!DRY && pgHasDb && !backup) throw new Error(`--backup=sim|nao é obrigatório quando o banco ${p.name} entra no escopo — perguntar ao humano se quer o dump antes de apagar`);
+  say.step(`reset ${p.name} · escopo ${scope} · ${svcs.join(", ")}${DRY ? " — SIMULAÇÃO, nada é apagado (executar: --confirmar=" + p.name + (pgHasDb ? " --backup=sim|nao" : "") + ")" : ""}`);
+
+  if (svcs.includes("postgres")) await resetPostgres(p, sub, backup);
+  if (svcs.includes("redis")) await resetRedis(p, sub);
+  if (svcs.includes("rabbitmq")) await resetRabbit(p, sub);
+  if (svcs.includes("keycloak")) await resetKeycloak(p, sub);
+
+  const names = svcs.flatMap((s) => SERVICE_SECRETS[s].map((k) => `${P(p)}_${k}`));
+  if (scope === "dados") {
+    say.step("recomposição");
+    if (DRY) return say.skip("apply refaria banco (grants, muros, script inicial) e usuários de teste");
+    resolveSecrets();
+    if (svcs.includes("postgres")) await applyPostgres();
+    if (svcs.includes("keycloak")) await applyKeycloak();
+  } else if (scope === "tudo") {
+    say.step("segredos e arquivos gerados");
+    const have = names.filter((n) => secret(n));
+    say.change(`.env: ${have.length} variável(is) ${P(p)}_* (${have.join(", ") || "nenhuma"}) e generated/projects/${p.name}.*`);
+    if (!DRY) {
+      envFile.remove(names); envFile.save();
+      for (const ext of ["env", "secrets.json"]) { const f = join(GENERATED, "projects", `${p.name}.${ext}`); if (existsSync(f)) unlinkSync(f); }
+      say.ok("segredos removidos — o apply seguinte gera NOVOS (recarregar o user-secrets do app: node infra-config.mjs secrets)");
+    }
+  } else if (scope === "recriar") {
+    say.step("recriar");
+    if (DRY) return say.skip(`apply recriaria tudo, com os mesmos segredos, e verify --projeto=${p.name} provaria`);
+    await apply();
+    opt.projeto = p.name;
+    return verify();
+  }
+  say.skip(`${p.name} segue no manifesto (projects.json): remover de vez = editar o manifesto + apply (humano)`);
+}
+
 // ───────────────────────── comandos ─────────────────────────
 async function apply() {
   resolveSecrets();
@@ -690,6 +866,7 @@ try {
   else if (cmd === "verify") { resolveSecrets(); process.exitCode = (await verify()) ? 1 : 0; }
   else if (cmd === "dashboards") await exportDashboards();
   else if (cmd === "secrets") { resolveSecrets(); loadUserSecrets(); }
+  else if (cmd === "reset") process.exitCode = (await reset()) ? 1 : 0;
 } catch (e) {
   console.error(`\n✘ ${e.message}`);
   process.exitCode = 1;

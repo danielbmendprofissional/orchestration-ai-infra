@@ -28,6 +28,33 @@ node infra-versions.mjs check     # versão nova de cada imagem (só leitura; qu
 
 `apply --only=postgres,redis,rabbitmq,keycloak,pgadmin` aplica só parte. Tudo é idempotente: rodar de novo não muda nada se já está certo.
 
+### Apagar dados ou recursos de um projeto (`reset`)
+
+```powershell
+node infra-config.mjs reset <projeto> --escopo=dados|recursos|tudo|recriar [--servico=postgres,redis,rabbitmq,keycloak]
+node infra-config.mjs reset <projeto> --escopo=... --confirmar=<projeto> --backup=sim|nao   # executa
+```
+
+Sem `--confirmar` é **simulação** (lista o que seria apagado, não muda nada). Executar exige o nome do projeto em `--confirmar` e, se o banco entra no escopo, `--backup=sim|nao` — a escolha é do humano (o agent pergunta; sem `--backup` o script recusa). O `reset` só enxerga o que tem o nome do projeto e que está no `projects.json`: nunca outro projeto, nunca a infra compartilhada.
+
+| Escopo | Postgres | Redis | RabbitMQ | Keycloak | Depois |
+|---|---|---|---|---|---|
+| `dados` | banco apagado e recriado vazio (grants, muros e `initScript` refeitos) | chaves `<p>:*` | mensagens das filas (filas ficam) | usuários e sessões (usuários de teste voltam) | recompõe sozinho |
+| `recursos` | banco + roles do projeto | chaves + usuário ACL | vhost + usuário | realm | `apply` recria, mesmos segredos |
+| `tudo` | = `recursos` | = `recursos` | = `recursos` | = `recursos` | + remove `PROJECT_<P>_*` do `.env` e `generated/projects/<p>.*`; o próximo `apply` gera segredos **novos** (rodar `secrets` de novo no app) |
+| `recriar` | = `recursos` | = `recursos` | = `recursos` | = `recursos` | `apply` + `verify --projeto` na sequência |
+
+`--servico` restringe a parte da casa (ex.: `--servico=postgres` = "só o banco"). Exemplos:
+
+```powershell
+node infra-config.mjs reset psiapoio --escopo=dados --servico=postgres               # só o conteúdo do banco
+node infra-config.mjs reset psiapoio --escopo=recursos --servico=postgres            # só o banco e as roles dele
+node infra-config.mjs reset psiapoio --escopo=tudo --confirmar=psiapoio --backup=sim # a casa inteira
+node infra-config.mjs reset psiapoio --escopo=recriar --confirmar=psiapoio --backup=nao
+```
+
+O backup é `pg_dump -F c` em `container/backups/<projeto>-<data>.dump` (fora do git). **Restore é sempre manual**, como dono do banco: `pg_restore -h localhost -p 5432 -U <projeto>_owner -d <projeto> --no-owner --role=<projeto>_owner <arquivo>` (senha: `PROJECT_<P>_PG_OWNER_PASSWORD`). Só o Postgres tem backup automático; Redis/RabbitMQ/Keycloak são apagados sem cópia. Tirar o projeto do manifesto de vez continua sendo editar o `projects.json` à mão.
+
 **Nunca `docker compose up` puro numa máquina nova:** o Redis não sobe sem `generated/redis/users.acl`, e o Keycloak precisa da role/banco que o `apply` cria. Para reiniciar um serviço que já existe, `docker compose restart <serviço>` é ok.
 
 ## Os muros entre projetos (o que o `verify` prova)
