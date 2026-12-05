@@ -44,6 +44,16 @@
       },
       "metrics": "host.docker.internal:5205"
     },
+    "icarus": {
+      "postgres": {},
+      "redis": {},
+      "keycloak": {
+        "redirectUris": ["http://localhost:4400/api/v1/auth/callback"],
+        "postLogoutRedirectUris": ["http://localhost:4400/*"],
+        "devUsers": [{ "username": "dev" }]
+      },
+      "metrics": "host.docker.internal:5305"
+    },
     "aiagentfaculdade": {
       "postgres": {}
     }
