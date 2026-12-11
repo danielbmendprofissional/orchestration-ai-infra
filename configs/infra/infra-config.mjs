@@ -851,7 +851,9 @@ async function up() {
   await applyPostgres();
   await applyRedis();
   say.step("subindo o resto");
-  compose("up", "-d", "--build");
+  // Sem --build: o postgres (único com build) já foi construído acima. Buildar de novo retaga a imagem e deixa
+  // o container em execução apontando pra uma imagem sem tag (o verify acusa "sem versão fixa").
+  compose("up", "-d");
   await waitHealthy(["keycloak", "rabbitmq", "omniroute"], 300);
   await applyRabbit();
   await applyKeycloak();

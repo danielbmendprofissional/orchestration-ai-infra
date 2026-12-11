@@ -388,8 +388,11 @@ async function doApply() {
       if (missing.length) { problems.push(`${id}: segredos ausentes no .env: ${missing.join(", ")} — provider não criado`); continue; }
       await step(`provider ${id}: criar`, async () => {
         const created = await api("POST", "/api/providers", pick(value, ["provider", "name", "apiKey", "priority", "globalPriority", "defaultModel", "providerSpecificData"]));
-        const extra = omit(value, ["provider", "name", "apiKey", "priority", "globalPriority", "defaultModel", "providerSpecificData"]);
-        if (Object.keys(extra).length) await api("PUT", `/api/providers/${created.connection.id}`, extra);
+        const extra = omit(value, ["provider", "name", "apiKey", "priority", "globalPriority", "defaultModel", "providerSpecificData", "isActive"]);
+        const connId = created.connection.id;
+        if (Object.keys(extra).length) await api("PUT", `/api/providers/${connId}`, extra);
+        // isActive vai numa chamada própria, por último: junto dos outros campos o servidor o ignora e o provider nasce ativo.
+        if (value.isActive === false) await api("PUT", `/api/providers/${connId}`, { isActive: false });
       });
       continue;
     }
