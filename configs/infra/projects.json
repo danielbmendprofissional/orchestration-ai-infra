@@ -56,6 +56,26 @@
     },
     "aiagentfaculdade": {
       "postgres": {}
+    },
+    "crmpsi": {
+      "postgres": {},
+      "rabbitmq": {},
+      "redis": {},
+      "keycloak": {
+        "realmRoles": ["admin", "profissional", "secretaria"],
+        "redirectUris": [
+          "http://localhost:5405/api/v1/auth/callback",
+          "http://localhost:4500/api/v1/auth/callback"
+        ],
+        "postLogoutRedirectUris": ["http://localhost:5405/*", "http://localhost:4500/*"],
+        "directAccessGrants": true,
+        "devUsers": [
+          { "username": "dev", "roles": ["admin"] },
+          { "username": "psicologa", "roles": ["profissional"] },
+          { "username": "secretaria", "roles": ["secretaria"] }
+        ]
+      },
+      "metrics": "host.docker.internal:5405"
     }
   }
 }
